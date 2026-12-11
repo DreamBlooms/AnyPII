@@ -272,39 +272,39 @@ std::vector<std::vector<double>> Engine::decode_slots(
 
     for (int chunk_start = 0; chunk_start < total; chunk_start += chunk_max) {
         const int chunk_len = std::min(chunk_max, total - chunk_start);
-        llama_batch batch = llama_batch_init(chunk_len, 0, 1);
-        batch.n_tokens = chunk_len;
+        llama_batch_ext * batch = llama_batch_ext_init(p->ctx);
         for (int i = 0; i < chunk_len; ++i) {
-            batch.token[i] = tokens[(size_t) chunk_start + i];
-            batch.pos[i] = (llama_pos) (chunk_start + i);
-            batch.n_seq_id[i] = 1;
-            batch.seq_id[i][0] = 0;
-            batch.logits[i] = 0;
+            const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[(size_t) chunk_start + i]);
+            llama_pos pos = (llama_pos) (chunk_start + i);
+            if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos)) {
+                llama_batch_ext_free(batch);
+                throw std::runtime_error("failed to build the decode batch");
+            }
         }
 
         std::vector<int> slot_ids;
         for (size_t si = 0; si < slots.size(); ++si) {
             const int idx = slots[si].token_index;
             if (idx >= chunk_start && idx < chunk_start + chunk_len) {
-                batch.logits[idx - chunk_start] = 1;
+                llama_batch_ext_set_output_logits(batch, idx - chunk_start, true);
                 slot_ids.push_back((int) si);
             }
         }
 
-        const int rc = llama_decode(p->ctx, batch);
+        const int rc = llama_process(p->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
         if (rc != 0) {
-            llama_batch_free(batch);
+            llama_batch_ext_free(batch);
             if (rc == 1) {
                 throw std::runtime_error("context is too small for this request");
             }
-            throw std::runtime_error("llama_decode failed");
+            throw std::runtime_error("llama_process failed");
         }
 
         for (int si : slot_ids) {
             const int idx = slots[si].token_index;
             const float * row = llama_get_logits_ith(p->ctx, idx - chunk_start);
             if (!row) {
-                llama_batch_free(batch);
+                llama_batch_ext_free(batch);
                 throw std::runtime_error("logits unavailable for slot");
             }
             const auto & groups = slots[si].label_groups;
@@ -325,7 +325,7 @@ std::vector<std::vector<double>> Engine::decode_slots(
             result[si] = std::move(scores);
         }
 
-        llama_batch_free(batch);
+        llama_batch_ext_free(batch);
     }
 
     return result;
@@ -394,24 +394,24 @@ std::vector<std::vector<double>> Engine::decode_branches(
         const int chunk_max = p->n_batch > 0 ? p->n_batch : std::max(1, P);
         for (int start = 0; start < P; start += chunk_max) {
             const int len = std::min(chunk_max, P - start);
-            llama_batch batch = llama_batch_init(len, 0, 1);
-            batch.n_tokens = len;
+            llama_batch_ext * batch = llama_batch_ext_init(p->ctx);
             for (int i = 0; i < len; ++i) {
-                batch.token[i] = prefix[(size_t) (start + i)];
-                batch.pos[i] = (llama_pos) (start + i);
-                batch.n_seq_id[i] = 1;
-                batch.seq_id[i][0] = 0;
-                batch.logits[i] = 0;
+                const int32_t idx = llama_batch_ext_add_token(batch, 0, prefix[(size_t) (start + i)]);
+                llama_pos pos = (llama_pos) (start + i);
+                if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos)) {
+                    llama_batch_ext_free(batch);
+                    throw std::runtime_error("failed to build the prefill batch");
+                }
             }
             const auto t0 = std::chrono::steady_clock::now();
-            const int rc = llama_decode(p->ctx, batch);
+            const int rc = llama_process(p->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
             p->prefill_ms += std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - t0).count();
             ++p->decode_calls;
-            llama_batch_free(batch);
+            llama_batch_ext_free(batch);
             if (rc != 0) {
                 if (rc == 1) throw std::runtime_error("context is too small for the shared prefix");
-                throw std::runtime_error("llama_decode failed while prefilling the shared prefix");
+                throw std::runtime_error("llama_process failed while prefilling the shared prefix");
             }
         }
         p->prefix_cache_tokens = prefix;
@@ -490,41 +490,40 @@ std::vector<std::vector<double>> Engine::decode_branches(
             total_tokens += (int) all_tails[(size_t) (base + r)].size();
         }
 
-        llama_batch batch = llama_batch_init(total_tokens, 0, 1);
-        batch.n_tokens = total_tokens;
+        llama_batch_ext * batch = llama_batch_ext_init(p->ctx);
         std::vector<int> last_index((size_t) n, -1);
-        int at = 0;
         for (int r = 0; r < n; ++r) {
             const auto & tail = all_tails[(size_t) (base + r)];
             for (size_t i = 0; i < tail.size(); ++i) {
-                batch.token[at] = tail[i];
-                batch.pos[at] = (llama_pos) (P + (int) i);
-                batch.n_seq_id[at] = 1;
-                batch.seq_id[at][0] = (llama_seq_id) (r + 1);
-                batch.logits[at] = 0;
-                ++at;
+                const int32_t idx = llama_batch_ext_add_token(batch, (llama_seq_id) (r + 1), tail[i]);
+                llama_pos pos = (llama_pos) (P + (int) i);
+                if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos)) {
+                    llama_batch_ext_free(batch);
+                    for (int k = 0; k < n; ++k) llama_memory_seq_rm(mem, (llama_seq_id) (k + 1), -1, -1);
+                    throw std::runtime_error("failed to build the branch batch");
+                }
+                last_index[(size_t) r] = idx;
             }
-            last_index[(size_t) r] = at - 1;
-            batch.logits[at - 1] = 1;
+            llama_batch_ext_set_output_logits(batch, last_index[(size_t) r], true);
         }
 
         const auto tb0 = std::chrono::steady_clock::now();
-        const int rc = llama_decode(p->ctx, batch);
+        const int rc = llama_process(p->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
         p->batch_ms += std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - tb0).count();
         p->batch_tokens += total_tokens;
         ++p->decode_calls;
         if (rc != 0) {
-            llama_batch_free(batch);
+            llama_batch_ext_free(batch);
             for (int r = 0; r < n; ++r) llama_memory_seq_rm(mem, (llama_seq_id) (r + 1), -1, -1);
             if (rc == 1) throw std::runtime_error("context is too small for this branch batch");
-            throw std::runtime_error("llama_decode failed");
+            throw std::runtime_error("llama_process failed");
         }
 
         for (int r = 0; r < n; ++r) {
             const float * row = llama_get_logits_ith(p->ctx, last_index[(size_t) r]);
             if (!row) {
-                llama_batch_free(batch);
+                llama_batch_ext_free(batch);
                 for (int k = 0; k < n; ++k) llama_memory_seq_rm(mem, (llama_seq_id) (k + 1), -1, -1);
                 throw std::runtime_error("logits unavailable for branch");
             }
@@ -533,7 +532,7 @@ std::vector<std::vector<double>> Engine::decode_branches(
                                    temperature);
         }
 
-        llama_batch_free(batch);
+        llama_batch_ext_free(batch);
         for (int r = 0; r < n; ++r) {
             llama_memory_seq_rm(mem, (llama_seq_id) (r + 1), -1, -1);
         }
@@ -564,46 +563,55 @@ void Engine::decode_single(const std::vector<llama_token> & tokens, int seq, int
     const int chunk_max = p->n_batch > 0 ? p->n_batch : std::max(1, (int) tokens.size());
     for (int offset = 0; offset < (int) tokens.size(); offset += chunk_max) {
         const int count = std::min(chunk_max, (int) tokens.size() - offset);
-        llama_batch batch = llama_batch_init(count, 0, 1);
-        batch.n_tokens = count;
+        llama_batch_ext * batch = llama_batch_ext_init(p->ctx);
         for (int i = 0; i < count; ++i) {
-            batch.token[i] = tokens[(size_t) (offset + i)];
-            batch.pos[i] = (llama_pos) (start + offset + i);
-            batch.n_seq_id[i] = 1;
-            batch.seq_id[i][0] = (llama_seq_id) seq;
-            batch.logits[i] = 0;
+            const int32_t idx = llama_batch_ext_add_token(batch, (llama_seq_id) seq, tokens[(size_t) (offset + i)]);
+            llama_pos pos = (llama_pos) (start + offset + i);
+            if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos)) {
+                llama_batch_ext_free(batch);
+                throw std::runtime_error("failed to build the decode batch");
+            }
         }
         if (logits_on_last && offset + count == (int) tokens.size()) {
-            batch.logits[count - 1] = 1;
+            llama_batch_ext_set_output_logits(batch, count - 1, true);
         }
-        const int rc = llama_decode(p->ctx, batch);
-        llama_batch_free(batch);
+        const int rc = llama_process(p->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+        llama_batch_ext_free(batch);
         if (rc != 0) {
             throw std::runtime_error(rc == 1 ? "context is too small"
-                                             : "llama_decode failed");
+                                             : "llama_process failed");
         }
     }
 }
 
 void Engine::decode_batch(const std::vector<EngineBatchToken> & tokens) {
     if (tokens.empty()) return;
-    llama_batch batch = llama_batch_init((int) tokens.size(), 0, 1);
-    batch.n_tokens = (int) tokens.size();
+    llama_batch_ext * batch = llama_batch_ext_init(p->ctx);
     for (size_t i = 0; i < tokens.size(); ++i) {
         const auto & t = tokens[i];
-        batch.token[i] = t.token;
-        batch.pos[i] = t.position;
-        batch.n_seq_id[i] = (int) t.sequences.size();
-        for (size_t k = 0; k < t.sequences.size(); ++k) {
-            batch.seq_id[i][k] = t.sequences[k];
+        if (t.sequences.empty()) {
+            llama_batch_ext_free(batch);
+            throw std::runtime_error("token has no sequence id");
         }
-        batch.logits[i] = t.logits ? 1 : 0;
+        const int32_t idx = llama_batch_ext_add_token(batch, t.sequences[0], t.token);
+        if (idx < 0) {
+            llama_batch_ext_free(batch);
+            throw std::runtime_error("failed to build the decode batch");
+        }
+        for (size_t k = 1; k < t.sequences.size(); ++k) {
+            if (!llama_batch_ext_add_seq(batch, idx, t.sequences[k])) {
+                llama_batch_ext_free(batch);
+                throw std::runtime_error("failed to build the decode batch");
+            }
+        }
+        llama_batch_ext_set_pos(batch, idx, &t.position);
+        llama_batch_ext_set_output_logits(batch, idx, t.logits);
     }
-    const int rc = llama_decode(p->ctx, batch);
-    llama_batch_free(batch);
+    const int rc = llama_process(p->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+    llama_batch_ext_free(batch);
     if (rc != 0) {
         throw std::runtime_error(rc == 1 ? "context is too small"
-                                         : "llama_decode failed");
+                                         : "llama_process failed");
     }
 }
 
